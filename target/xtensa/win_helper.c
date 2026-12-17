@@ -31,6 +31,7 @@
 #include "exec/helper-proto.h"
 #include "qemu/host-utils.h"
 #include "exec/exec-all.h"
+#include "disas/disas.h"
 
 static void copy_window_from_phys(CPUXtensaState *env,
                                   uint32_t window, uint32_t phys, uint32_t n)
@@ -104,6 +105,16 @@ void HELPER(sync_windowbase)(CPUXtensaState *env)
 void HELPER(entry)(CPUXtensaState *env, uint32_t pc, uint32_t s, uint32_t imm)
 {
     int callinc = (env->sregs[PS] & PS_CALLINC) >> PS_CALLINC_SHIFT;
+
+    /* Trace executed windowed entries, including repeated calls in cached TBs. */
+    if (unlikely(qemu_loglevel_mask(CPU_LOG_PCALL)) &&
+        qemu_log_in_addr_range(pc)) {
+        const char *name = lookup_symbol(pc);
+
+        qemu_log("ENTRY cpu=%d pc=0x%08x a%u=0x%08x frame=%u inc=%d %s\n",
+                 env_cpu(env)->cpu_index, pc, s, env->regs[s], imm, callinc,
+                 name ? name : "");
+    }
 
     env->regs[(callinc << 2) | (s & 3)] = env->regs[s] - imm;
     env->windowbase_next = env->sregs[WINDOW_BASE] + callinc;

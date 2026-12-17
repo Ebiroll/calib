@@ -481,7 +481,7 @@ const QEMULogItem qemu_log_items[] = {
     { CPU_LOG_MMU, "mmu",
       "log MMU-related activities" },
     { CPU_LOG_PCALL, "pcall",
-      "x86 only: show protected mode far calls/returns/exceptions" },
+      "x86 protected mode far calls/returns/exceptions or Xtensa ENTRY" },
     { CPU_LOG_RESET, "cpu_reset",
       "show CPU state before CPU resets" },
     { LOG_UNIMP, "unimp",

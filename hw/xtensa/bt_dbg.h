@@ -14,20 +14,9 @@
 /* Exchange Memory base address */
 #define EM_BASE_ADDR    0x3FFB0000
 
-/*
- * RXSTAT (offset 0x00) - RX status flags
- */
-typedef union {
-    uint16_t val;
-    struct {
-        uint16_t pkt_valid   : 1;  /* Descriptor valid */
-        uint16_t crc_err     : 1;  /* CRC error */
-        uint16_t hec_err     : 1;  /* HEC error */
-        uint16_t mic_err     : 1;  /* MIC failure */
-        uint16_t decrypt_err : 1;  /* Decryption failure */
-        uint16_t reserved    : 11;
-    };
-} em_bt_rxstat_t;
+/* Classic RX link word. The frame ISR tests bit 15 at offset zero. */
+#define EM_BT_RX_DONE 0x8000
+#define EM_BT_RX_NEXT 0x7fff
 
 /*
  * BT Header (offset 0x02) - Baseband packet header
@@ -99,8 +88,8 @@ typedef union {
  * Complete RX Descriptor (custom layout, 14 bytes)
  */
 typedef struct __attribute__((packed)) {
-    uint16_t next_ptr;    /* 0x00: EM offset to next desc (0x2390) */
-    uint16_t rxstat;      /* 0x02: HW status (Bit 15 = DONE) */
+    uint16_t link;        /* 0x00: completion flag and next EM offset */
+    uint16_t rxstat;      /* 0x02: raw status, bit meanings unverified */
     uint16_t bt_header;   /* 0x04: LT_ADDR, Packet Type, etc. */
     uint16_t acl_header;  /* 0x06: LLID and Payload Length */
     uint16_t reserved;    /* 0x08: Gap/Padding */
@@ -586,29 +575,17 @@ static inline const char *acl_llid_name(uint8_t llid)
     return names[llid & 3];
 }
 
-/* Debug print helper for RX descriptor */
-static inline void em_bt_rxdesc_print(const em_bt_rxdesc_t *desc, uint32_t addr)
+/* Decode little-endian bytes even when a descriptor straddles words. */
+static inline void em_bt_rxdesc_print(const uint8_t *desc, unsigned slot,
+                                      uint16_t before)
 {
-#if 1
-    em_bt_rxstat_t stat = { .val = desc->rxstat };
-    em_bt_header_t hdr = { .raw = desc->bt_header };
-    em_acl_header_t acl = { .raw = desc->acl_header };
+    uint16_t link = lduw_le_p(desc);
 
-    qemu_log("BT_RXDESC @ 0x%08x:\n", addr);
-    qemu_log("  NEXT_PTR: 0x%04x\n", desc->next_ptr);
-    qemu_log("  RXSTAT: 0x%04x (valid=%d crc_err=%d hec_err=%d)\n",
-             stat.val, stat.pkt_valid, stat.crc_err, stat.hec_err);
-    qemu_log("  BT_HDR: 0x%04x (lt=%d type=%s flow=%d arqn=%d seqn=%d)\n",
-             hdr.raw, hdr.lt_addr, bt_pkt_type_name(hdr.type),
-             hdr.flow, hdr.arqn, hdr.seqn);
-    qemu_log("  ACL_HDR: 0x%04x (llid=%s flow=%d len=%d)\n",
-             acl.raw, acl_llid_name(acl.llid), acl.flow, acl.length);
-    qemu_log("  DATA_PTR: 0x%04x -> 0x%08x\n",
-             desc->data_ptr, EM_BASE_ADDR + (desc->data_ptr & 0x1FFF));
-    qemu_log("  RFSTAT_PTR: 0x%04x -> 0x%08x\n",
-             desc->rfstat_ptr, EM_BASE_ADDR + (desc->rfstat_ptr & 0x1FFF));
-#endif
-    (void)desc; (void)addr;  /* Suppress unused warnings */
+    qemu_log("BT_RX slot=%u link=%04x->%04x next=%04x done=%u "
+             "word2=%04x word4=%04x\n",
+             slot, before, link, link & EM_BT_RX_NEXT,
+             !!(link & EM_BT_RX_DONE), lduw_le_p(desc + 2),
+             lduw_le_p(desc + 4));
 }
 
 /* Debug print helper for TX descriptor */

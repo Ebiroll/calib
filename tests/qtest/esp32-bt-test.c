@@ -91,10 +91,40 @@ static void test_fine_target(void)
     qtest_quit(s);
 }
 
+static void test_ble_exchange(void)
+{
+    QTestState *s = qtest_init("-machine esp32 -nic none");
+    const unsigned et = 0x3ffb0000;
+    const unsigned ble = BT_BASE + 0x200;
+
+    qtest_writel(s, CLK_EN, 1U << 11);
+    qtest_writel(s, ble, 0x100);
+    qtest_writel(s, ble + 12, 0);
+    qtest_writew(s, et + 4, 2);
+    qtest_writew(s, et + 6, 0x3e0);
+    qtest_writel(s, et + 8, 0x03e00002);
+    qtest_writew(s, et + 8, 0);
+    qtest_clock_step(s, 1249999);
+    g_assert_cmphex(qtest_readl(s, et + 4), ==, 0x03e00002);
+    qtest_clock_step(s, 1);
+    g_assert_cmphex(qtest_readl(s, et + 4), ==, 0x03e00012);
+    g_assert_cmphex(qtest_readl(s, ble + 20) & 8, ==, 8);
+    g_assert_cmphex(qtest_readl(s, ble + 16) & 8, ==, 0);
+    qtest_writel(s, ble + 12, 8);
+    g_assert_cmphex(qtest_readl(s, ble + 16) & 8, ==, 8);
+    qtest_writel(s, ble + 24, 8);
+    qtest_clock_step(s, 625000);
+    g_assert_cmphex(qtest_readl(s, et + 8), ==, 0x03e00000);
+    g_assert_cmphex(qtest_readl(s, ble + 16) & 8, ==, 0);
+    g_assert_cmphex(qtest_readl(s, ble + 20) & 8, ==, 0);
+    qtest_quit(s);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/esp32/bt/clock", test_clock);
     qtest_add_func("/esp32/bt/fine-target", test_fine_target);
+    qtest_add_func("/esp32/bt/ble-exchange", test_ble_exchange);
     return g_test_run();
 }

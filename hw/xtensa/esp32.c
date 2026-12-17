@@ -186,6 +186,8 @@ static struct {
 /* Legacy pointer for hexdump (now aliased to vhci_state) */
 #define vhci_hci_data_ptr vhci_state.pending_pkt_ptr
 
+static bool bt_trace;
+
 /* Intercepts the Data Plane (Exchange Memory) */
 static uint64_t btdm_em_read(void *opaque, hwaddr addr, unsigned size) {
     uint8_t *em_ptr = (uint8_t *)opaque;
@@ -236,12 +238,41 @@ static uint64_t btdm_em_read(void *opaque, hwaddr addr, unsigned size) {
     return val;
 }
 
+static void ble_et_write(unsigned index);
+
 static void btdm_em_write(void *opaque, hwaddr addr, uint64_t val, unsigned size) {
     uint8_t *em_ptr = (uint8_t *)opaque;
     static bool osi_table_written = false;
     static int ble_cs_write_count = 0;
 
+    /* Include partial writes and 32-bit stores straddling a slot boundary. */
+    unsigned slot = 0;
+    uint8_t *link = NULL;
+    uint16_t before = 0;
+
+    if (bt_trace && addr < EM_BT_TXDESC_OFFSET &&
+        addr + size > EM_BT_RXDESC_OFFSET) {
+        slot = (addr + size - 1 - EM_BT_RXDESC_OFFSET) / EM_BT_RXDESC_STRIDE;
+        if (slot < 4) {
+            link = em_ptr + EM_BT_RXDESC_OFFSET + slot * EM_BT_RXDESC_STRIDE;
+            before = lduw_le_p(link);
+        }
+    }
     memcpy(em_ptr + addr, &val, size);
+    if (addr < 64) {
+        ble_et_write(addr / 4);
+        if (addr + size < 65 && addr / 4 != (addr + size - 1) / 4) {
+            ble_et_write((addr + size - 1) / 4);
+        }
+    }
+    if (bt_trace && addr < 64) {
+        qemu_log("BT_ET slot=%u word=%08x addr=%02x size=%u\n",
+                 (unsigned)addr / 4, ldl_le_p(em_ptr + (addr & ~3ULL)),
+                 (unsigned)addr, size);
+    }
+    if (link && before != lduw_le_p(link)) {
+        em_bt_rxdesc_print(link, slot, before);
+    }
 
     /* Monitor controller status writes at 0x3ffbf3fc */
     if (addr == BTDM_CTRL_STATUS_OFFSET ||
@@ -663,8 +694,69 @@ static const MemoryRegionOps bt_lc_ops = {
 /* Classic ea_prog_timer uses 27-bit slots, not the half-slot CLK latch. */
 static QEMUTimer *bt_fine_timer;
 static uint32_t bt_target;
-static bool bt_trace;
 static qemu_irq rwbt_irq;
+/* One virtual slot for a legacy advertising event. No RF model. */
+typedef struct {
+    QEMUTimer *timer;
+    uint8_t *entry;
+    uint32_t armed;
+} BLEExchangeSlot;
+
+static BLEExchangeSlot ble_et[16];
+static qemu_irq rwble_irq;
+#define BLE_ET_END 0x08
+
+static void ble_et_irq(void)
+{
+    uint32_t pending = btdm_state.bleintrawstat & btdm_state.bleintcntl &
+                       BLE_ET_END;
+
+    btdm_state.bleintstat = (btdm_state.bleintstat & ~BLE_ET_END) | pending;
+    qemu_set_irq(rwble_irq, !!pending);
+}
+
+static void ble_et_reset(void)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(ble_et); i++) {
+        timer_del(ble_et[i].timer);
+    }
+    btdm_state.bleintrawstat &= ~BLE_ET_END;
+    ble_et_irq();
+}
+
+static void ble_et_complete(void *opaque)
+{
+    BLEExchangeSlot *slot = opaque;
+
+    if (ldl_le_p(slot->entry) != slot->armed) {
+        return;
+    }
+    stl_le_p(slot->entry, slot->armed | 0x10);
+    if (bt_trace) {
+        qemu_log("BT_ET complete slot=%td word=%08x\n",
+                 slot - ble_et, slot->armed | 0x10);
+    }
+    btdm_state.bleintrawstat |= BLE_ET_END;
+    ble_et_irq();
+}
+
+static void ble_et_write(unsigned index)
+{
+    BLEExchangeSlot *slot = &ble_et[index];
+    uint32_t word = ldl_le_p(slot->entry);
+    unsigned cs = word >> 16;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / BT_SLOT_NS;
+
+    timer_del(slot->timer);
+    if ((word & 0xffff) != 2 || cs < 64 || cs >= 0x8000 ||
+        !(btdm_state.blecntl & BLECNTL_RWBLE_EN)) {
+        return;
+    }
+    slot->armed = word;
+    timer_mod(slot->timer, (now + ((index - now) & 15) + 1) * BT_SLOT_NS);
+}
+
+
 
 static void bt_update_fine_irq(void)
 {
@@ -1063,14 +1155,17 @@ static void phy_mmio_write(void *opaque, hwaddr addr, uint64_t val, unsigned siz
         if (val & (1 << 30)) {
             btdm_state.blecntl &= ~(1 << 30);
         }
-        /* Update BLE timer based on enable bit */
+        if (!(val & BLECNTL_RWBLE_EN) || (val & BIT(31))) {
+            ble_et_reset();
+        }
         ble_timer_update();
         break;
     case 0x204: btdm_state.bleversion = val; break;
     case 0x208: break; /* BLECONF is read-only. */
     case 0x20C: 
         qemu_log("BTDM: BLEINTCNTL write 0x%08" PRIx64 " (enables interrupts)\n", val);
-        btdm_state.bleintcntl = val; 
+        btdm_state.bleintcntl = val;
+        ble_et_irq();
         break;
     case 0x210: btdm_state.bleintstat = val; break;
     case 0x214: btdm_state.bleintrawstat = val; break;
@@ -1081,6 +1176,7 @@ static void phy_mmio_write(void *opaque, hwaddr addr, uint64_t val, unsigned siz
         btdm_state.bleintack = val;
         btdm_state.bleintstat &= ~val;
         btdm_state.bleintrawstat &= ~val;
+        ble_et_irq();
         /* Lower IRQ if no more interrupts pending */
         if (ble_timer_state.irq && btdm_state.bleintstat == 0) {
             qemu_irq_lower(ble_timer_state.irq);
@@ -1312,18 +1408,9 @@ static void ble_timer_cb(void *opaque)
         btdm_state.bleintrawstat |= BLE_GROSSTGTINT_INTSTAT_BIT;
     }
     
-    /* Set EVENTINT periodically (every 64 slots ~ 40ms) to complete advertising/scanning events */
-    if ((btdm_state.blebasetimecnt & 0x3F) == 0) {
-        btdm_state.bleintrawstat |= BLE_EVENTINT_INTSTAT_BIT;
-    }
-    
-    /* Set EVENTAPFAINT occasionally (every 128 slots ~ 80ms) */
-    if ((btdm_state.blebasetimecnt & 0x7F) == 0) {
-        btdm_state.bleintrawstat |= BLE_EVENTAPFAINT_INTSTAT_BIT;
-    }
-    
     /* Check which enabled interrupts should fire */
-    uint32_t pending = btdm_state.bleintrawstat & btdm_state.bleintcntl;
+    uint32_t pending = btdm_state.bleintrawstat & btdm_state.bleintcntl &
+                       ~BLE_ET_END;
     if (pending) {
         btdm_state.bleintstat |= pending;
         /* Clear rawstat bits that we're now asserting */
@@ -1612,6 +1699,7 @@ static void esp32_soc_reset(DeviceState *dev)
     }
     if (s->requested_reset & ESP32_SOC_RESET_PERIPH) {
         bt_fine_reset();
+        ble_et_reset();
         btdm_state.clk_latch = 0;
         device_cold_reset(DEVICE(&s->dport));
         device_cold_reset(DEVICE(&s->intmatrix));
@@ -1868,6 +1956,12 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
     /* Initialize BLE timer for interrupt generation - connect to BT_BB interrupt */
     {
         qemu_irq bt_bb_irq = qdev_get_gpio_in(DEVICE(&s->intmatrix), ETS_BT_BB_INTR_SOURCE);
+        rwble_irq = qdev_get_gpio_in(DEVICE(&s->intmatrix), ETS_RWBLE_INTR_SOURCE);
+        for (unsigned i = 0; i < ARRAY_SIZE(ble_et); i++) {
+            ble_et[i].entry = em_storage + 4 * i;
+            ble_et[i].timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                           ble_et_complete, &ble_et[i]);
+        }
         rwbt_irq = qdev_get_gpio_in(DEVICE(&s->intmatrix), ETS_RWBT_INTR_SOURCE);
         bt_trace = getenv("ESP32_BT_TRACE") != NULL;
         bt_fine_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, bt_fine_expire, s);
