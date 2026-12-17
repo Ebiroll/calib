@@ -99,6 +99,9 @@ int64_t icount_percpu_budget(int cpu_count)
         timeslice = limit;
     }
 
+    if (icount_max_slice && cpu_count > 1 && timeslice > icount_max_slice) {
+        return icount_max_slice;
+    }
     return timeslice;
 }
 

@@ -102,12 +102,13 @@ static int btdm_em_debug_level = 1;
 #define BLE_EVENTINT_INTSTAT_BIT    (1 << 8)   /* Event done interrupt */
 #define BLE_SWINT_INTSTAT_BIT       (1 << 9)   /* Software interrupt */
 
+#define BLECNTL_RWBLE_EN BIT(8)
+
 /* EM region boundaries for BLE CS detection */
 #define EM_BLE_END_OFFSET   0x3000  /* End of BLE region in EM */
 
 /* Forward declarations */
 static void btdm_state_init(void);
-static void ble_force_start_timer(void);
 static void deep_sleep_wakeup_cb(void *opaque);
 static void deep_sleep_slot_sync_cb(void *opaque);
 
@@ -237,7 +238,6 @@ static uint64_t btdm_em_read(void *opaque, hwaddr addr, unsigned size) {
 
 static void btdm_em_write(void *opaque, hwaddr addr, uint64_t val, unsigned size) {
     uint8_t *em_ptr = (uint8_t *)opaque;
-    static bool ble_timer_force_started = false;
     static bool osi_table_written = false;
     static int ble_cs_write_count = 0;
 
@@ -258,19 +258,12 @@ static void btdm_em_write(void *opaque, hwaddr addr, uint64_t val, unsigned size
     }
     
     /* Only count post-OSI CS writes (0x2A60-0x2C00) AFTER OSI table is written */
-    if (!ble_timer_force_started && osi_table_written &&
+    if (!vhci_active && osi_table_written &&
         addr >= BLE_OSI_FUNCS_END && addr < 0x2C00) {
         ble_cs_write_count++;
         if (ble_cs_write_count >= 50) {
             /* Post-OSI CS writes detected - initialization should be complete */
-            ble_timer_force_started = true;
-            vhci_active = true;  /* NOW enable VHCI register interception */
-            fprintf(stderr, ">>> BTDM: Force-starting BLE timer (after %d post-OSI CS writes at 0x%04" HWADDR_PRIx ")\n",
-                    ble_cs_write_count, addr);
-            fprintf(stderr, ">>> BTDM: VHCI now active\n");
-            /* NOTE: Cannot write to VHCI_STATUS (0x700c) - it overlaps with heap at 0x3ffb6388-0x3ffb8000 */
-            ble_force_start_timer();
-            fprintf(stderr, ">>> BTDM: Timer force-start complete, enabled=%d\n", ble_timer_state.enabled);
+            vhci_active = true;
         }
     }
 
@@ -453,8 +446,10 @@ static const MemoryRegionOps btdm_em_ops = {
  * The BLE section starts at offset 0x200.
  */
 
-/* Simple monotonic clock counter for BTDM - increments on each read */
-static uint32_t btdm_clock_counter = 0;
+/* Classic CLK advances in half slots. BLE base time counts full slots. */
+#define BT_SLOT_NS 625000LL
+#define BT_FINE_IRQ BIT(9)
+#define BLE_BASE_MASK 0x07ffffff
 
 /* BTDM register state - covers both BR/EDR (0x000-0x1FF) and BLE (0x200+) sections */
 static struct {
@@ -665,6 +660,60 @@ static const MemoryRegionOps bt_lc_ops = {
     },
 };
 
+/* Classic ea_prog_timer uses 27-bit slots, not the half-slot CLK latch. */
+static QEMUTimer *bt_fine_timer;
+static uint32_t bt_target;
+static bool bt_trace;
+static qemu_irq rwbt_irq;
+
+static void bt_update_fine_irq(void)
+{
+    uint32_t pending = btdm_state.btintrawstat & btdm_state.btintcntl &
+                       BT_FINE_IRQ;
+    bool changed = (btdm_state.btintstat & BT_FINE_IRQ) != pending;
+
+    btdm_state.btintstat = (btdm_state.btintstat & ~BT_FINE_IRQ) | pending;
+    if (changed) {
+        qemu_set_irq(rwbt_irq, !!pending);
+    }
+}
+
+static void bt_fine_expire(void *opaque)
+{
+    Esp32SocState *soc = opaque;
+
+    if (!(soc->dport.wifi_clk_en & BIT(11))) {
+        return;
+    }
+    if (bt_trace) {
+        qemu_log("BT slot=%" PRId64 " FINETGT expired target=%u mask=%#x\n",
+                 (int64_t)(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / BT_SLOT_NS),
+                 bt_target, btdm_state.btintcntl);
+    }
+    btdm_state.btintrawstat |= BT_FINE_IRQ;
+    bt_update_fine_irq();
+}
+
+static void bt_fine_reset(void)
+{
+    timer_del(bt_fine_timer);
+    bt_target = 0;
+    btdm_state.btintcntl &= ~BT_FINE_IRQ;
+    btdm_state.btintrawstat &= ~BT_FINE_IRQ;
+    bt_update_fine_irq();
+}
+
+static void bt_set_target(uint32_t value)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t slot = now / BT_SLOT_NS;
+    uint32_t delta;
+
+    bt_target = value & BLE_BASE_MASK;
+    delta = (bt_target - slot) & BLE_BASE_MASK;
+    timer_mod(bt_fine_timer, (slot + delta) * BT_SLOT_NS);
+}
+
 static void btdm_state_init(void)
 {
     if (btdm_state.initialized) {
@@ -709,8 +758,8 @@ static void btdm_state_init(void)
     /* Initialize BLE section with values from real hardware */
     btdm_state.blecntl = 0x000003e0;
     btdm_state.bleversion = 0x08000900;  /* TYP=8, REL=0, UPG=9, BUILD=0 */
-    /* BLECONF: Bit31=DualMode, Bit21=Coex, Bits13:8=Freq(0x28=40MHz) */
-    btdm_state.bleconf = (1u << 31) | (1u << 21) | (0x28 << 8);
+    /* Read-only capabilities observed on ESP32-D0WDQ6-V3 rev 3.1. */
+    btdm_state.bleconf = 0x8322d4b0;
     btdm_state.bleintcntl = 0x00000000;
     btdm_state.bleintstat = 0x00000000;
     btdm_state.bleintrawstat = 0x00000001;
@@ -763,6 +812,12 @@ static void btdm_state_init(void)
 
 static uint64_t phy_mmio_read(void *opaque, hwaddr addr, unsigned size)
 {
+    Esp32SocState *soc = opaque;
+
+    /* BTDM registers read as zero while the baseband clock is gated. */
+    if (!(soc->dport.wifi_clk_en & BIT(11))) {
+        return 0;
+    }
     uint32_t val = 0;
 
     btdm_state_init();
@@ -778,18 +833,8 @@ static uint64_t phy_mmio_read(void *opaque, hwaddr addr, unsigned size)
     case 0x010: val = btdm_state.btintstat; break;
     case 0x014: val = btdm_state.btintrawstat; break;
     case 0x018: val = btdm_state.btintack; break;
-    case 0x01C:
-        /* BT Clock latch register - 28-bit Bluetooth clock (312.5us ticks)
-         * Bit 31 = sample request (write 1 to latch, reads as 0 when complete)
-         * Use real QEMU clock for accurate timing */
-        {
-            uint64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-            /* BT clock ticks every 312.5us = 312500ns */
-            uint32_t bt_clock = (uint32_t)(now_ns / 312500ULL) & 0x0FFFFFFF;
-            /* Bit 31 always reads as 0 (sample complete) */
-            val = bt_clock;
-        }
-        break;
+    case 0x01C: val = btdm_state.clk_latch; break;
+    case 0x0B8: val = bt_target; break;
     case 0x028: val = btdm_state.reg_028; break;
     case 0x02C: val = btdm_state.reg_02c; break;
     case 0x030: val = btdm_state.reg_030; break;
@@ -833,21 +878,10 @@ static uint64_t phy_mmio_read(void *opaque, hwaddr addr, unsigned size)
     case 0x1E0: val = btdm_state.reg_1e0; break;
     /* BLE Section (offset 0x200+) */
     case 0x200:
-        /* BLECNTL - BLE control register
-         * Ensure BLE_IN_PROCESS (bit 8) is clear so r_rwip_sleep/r_rwip_init don't hang */
-        val = btdm_state.blecntl & ~(1u << 8);
+        val = btdm_state.blecntl;
         break;
     case 0x204: val = btdm_state.bleversion; break;
-    case 0x208:
-        /* BLECONF - Hardware configuration register
-         * Bit 31: Dual Mode support (BLE + BR/EDR)
-         * Bit 21: Coexistence support (WiFi/BT coex)
-         * Bits 13:8: Frequency config (0x28 = 40MHz crystal)
-         * This tells btdm_controller_init about hardware capabilities */
-        val = (1u << 31) |      /* Dual Mode support */
-              (1u << 21) |      /* Coexistence support */
-              (0x28 << 8);      /* 40MHz frequency */
-        break;
+    case 0x208: val = btdm_state.bleconf; break;
     case 0x20C: val = btdm_state.bleintcntl; break;
     case 0x210: 
         val = btdm_state.bleintstat;
@@ -858,35 +892,17 @@ static uint64_t phy_mmio_read(void *opaque, hwaddr addr, unsigned size)
     case 0x214: val = btdm_state.bleintrawstat; break;
     case 0x218: val = btdm_state.bleintack; break;
     case 0x21C:
-        /* BLEBASETIMECNT - 28-bit counter incrementing every 312.5us (half-slot)
-         * Bit 31 is "Busy" flag - firmware loops with bltz while bit 31 is SET
-         * Must return bit 31 CLEAR (0) to indicate ready/not busy
-         * Use real QEMU clock to compute value */
-        {
-            uint64_t now_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-            /* 312.5us = 312500ns per tick */
-            uint32_t base_ticks = (uint32_t)(now_ns / 312500ULL) & 0x0FFFFFFF;
-            /* Bit 31 = 0 (not busy/ready), bits 27:0 = counter */
-            val = base_ticks;  /* Bit 31 clear = ready */
-        }
+        /* ESP32 rev 3.1 measured 8000 base ticks per five seconds. */
+        val = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / BT_SLOT_NS) & BLE_BASE_MASK;
         break;
+    case 0x020:
     case 0x220:
-        /* BLEFINETIMECNT / BBIF_COEX_STATUS
-         * During normal operation: 10-bit fine time counter (0-624)
-         * During PHY init: Coex status register
-         *   Bit 0 = RX active
-         *   Bit 4 = TX active
-         *   Bit 8 = BLE_IN_PROCESS (baseband busy/power-up)
-         *   Bit 31 = status valid (clear = ready)
-         * Return 0 to indicate all idle, PHY ready, not in process */
-        val = 0;  /* All idle: no RX, no TX, not in process, ready */
+        /* ROM 0x400158d4 rounds CLK >> 1 up for the final 106 us. */
+        /* Microseconds remaining in the current 625 us slot. */
+        val = (BT_SLOT_NS - 1 - qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) %
+               BT_SLOT_NS) / 1000;
         break;
-    case 0x224:
-        /* BLEBDADDRL / PHY_STATUS2 - BD address low, also polled during PHY init
-         * Bit 8 = BLE_IN_PROCESS (must be 0 or r_rwip_sleep/r_rwip_init hang)
-         * Bit 31 clear = ready for bltz check */
-        val = btdm_state.blebdaddrl & ~((1u << 8) | (1u << 31));  /* Clear bits 8 and 31 */
-        break;
+    case 0x224: val = btdm_state.blebdaddrl; break;
     case 0x228: val = btdm_state.blebdaddru; break;
     case 0x22C: val = btdm_state.blecurrentrxdescptr; break;
     /* Deep sleep registers - bit 31 always reads as 0 (not sleeping in emulation) */
@@ -955,7 +971,8 @@ static void phy_mmio_write(void *opaque, hwaddr addr, uint64_t val, unsigned siz
     case 0x000: 
         /* BTCNTL - store value, bits 31/30 will auto-clear on read */
         btdm_state.btcntl = val;
-        if (val & (1 << 31)) {
+        if (val & BIT(31)) {
+            bt_fine_reset();
             qemu_log_mask(LOG_GUEST_ERROR, "BTDM: Guest set BTCNTL bit 31 (soft reset)\n");
         }
         if (val & (1 << 30)) {
@@ -963,17 +980,34 @@ static void phy_mmio_write(void *opaque, hwaddr addr, uint64_t val, unsigned siz
         }
         break;
     case 0x004: btdm_state.btversion = val; break;
-    case 0x00C: btdm_state.btintcntl = val; break;
-    case 0x010: btdm_state.btintstat = val; break;
-    case 0x014: btdm_state.btintrawstat = val; break;
-    case 0x018: btdm_state.btintack = val; break;
-    case 0x01C:
-        /* Clock latch register - when bit 31 is set, latch current clock and clear bit 31 */
-        if (val & 0x80000000) {
-            /* Sample request: latch current clock value, bit 31 cleared immediately */
-            btdm_state.clk_latch = (btdm_clock_counter & 0x07FFFFFF);  /* 27-bit clock value */
+    case 0x00C:
+    case 0x0B8:
+        if (bt_trace) {
+            qemu_log("BT slot=%" PRId64 " %s=0x%08" PRIx64 "\n",
+                     (int64_t)(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / BT_SLOT_NS),
+                     addr == 0x00C ? "INTCNTL" : "FINETGT", val);
+        }
+        if (addr == 0x00C) {
+            btdm_state.btintcntl = val;
+            bt_update_fine_irq();
         } else {
-            btdm_state.clk_latch = val;
+            bt_set_target(val);
+        }
+        break;
+    case 0x010:
+    case 0x014:
+        /* Status is read-only. ACK is the write-one-to-clear register. */
+        break;
+    case 0x018:
+        btdm_state.btintrawstat &= ~val;
+        btdm_state.btintstat &= ~(val & ~BT_FINE_IRQ);
+        bt_update_fine_irq();
+        break;
+    case 0x01C:
+        /* SAMP completes synchronously. Hold the sample until the next request. */
+        if (val & BIT(31)) {
+            btdm_state.clk_latch = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) /
+                                    (BT_SLOT_NS / 2)) & 0x0fffffff;
         }
         break;
     case 0x028: btdm_state.reg_028 = val; break;
@@ -1033,7 +1067,7 @@ static void phy_mmio_write(void *opaque, hwaddr addr, uint64_t val, unsigned siz
         ble_timer_update();
         break;
     case 0x204: btdm_state.bleversion = val; break;
-    case 0x208: btdm_state.bleconf = val; break;
+    case 0x208: break; /* BLECONF is read-only. */
     case 0x20C: 
         qemu_log("BTDM: BLEINTCNTL write 0x%08" PRIx64 " (enables interrupts)\n", val);
         btdm_state.bleintcntl = val; 
@@ -1187,7 +1221,9 @@ static void ble_timer_cb(void *opaque)
     }
 
     /* Increment the base time counter (simulates 625µs slots) */
-    btdm_clock_counter += 625;
+    /* The slot counter raises raw status even when its IRQ is masked. */
+    btdm_state.btintrawstat |= BLE_CSCNT_INTSTAT_BIT;
+    btdm_state.bleintrawstat |= BLE_CSCNT_INTSTAT_BIT;
     btdm_state.blebasetimecnt = (btdm_state.blebasetimecnt + 1) & 0x07FFFFFF;
     btdm_state.blefinetimecnt = (btdm_state.blefinetimecnt + 312) & 0x3FF;
 
@@ -1325,7 +1361,7 @@ static void ble_timer_init(qemu_irq irq)
     }
 
     ble_timer_state.irq = irq;
-    ble_timer_state.period_ns = 625 * 1000;  /* 625µs = BLE slot time */
+    ble_timer_state.period_ns = BT_SLOT_NS;  /* 625µs = BLE slot time */
     ble_timer_state.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ble_timer_cb, NULL);
     ble_timer_state.enabled = false;
 
@@ -1339,7 +1375,7 @@ static void ble_timer_init(qemu_irq irq)
 /* Start/stop BLE timer based on BLECNTL register */
 static void ble_timer_update(void)
 {
-    bool should_run = (btdm_state.blecntl & 0x1);  /* Bit 0 = RWBLE_EN */
+    bool should_run = btdm_state.blecntl & BLECNTL_RWBLE_EN;
     
     if (should_run && !ble_timer_state.enabled) {
         ble_timer_state.enabled = true;
@@ -1450,21 +1486,6 @@ static void deep_sleep_slot_sync_cb(void *opaque)
         qemu_set_irq(ble_timer_state.irq, 0);
     }
 }
-
-static void ble_force_start_timer(void)
-{
-    fprintf(stderr, ">>> ble_force_start_timer: timer=%p, blecntl=0x%x\n",
-            (void*)ble_timer_state.timer, btdm_state.blecntl);
-    btdm_state_init();
-    btdm_state.blecntl |= 0x1;  /* Set RWBLE_EN */
-    btdm_state.bleintcntl = 0x137;  /* Enable CSCNT, RXINT, SLPINT, FINETGT, GROSSTGT, EVENTINT */
-    if (ble_timer_state.timer) {
-        ble_timer_update();
-    } else {
-        fprintf(stderr, ">>> WARNING: BLE timer not initialized yet!\n");
-    }
-}
-
 
 static void remove_cpu_watchpoints(XtensaCPU* xcs)
 {
@@ -1590,6 +1611,8 @@ static void esp32_soc_reset(DeviceState *dev)
         device_cold_reset(DEVICE(&s->rtc_cntl));
     }
     if (s->requested_reset & ESP32_SOC_RESET_PERIPH) {
+        bt_fine_reset();
+        btdm_state.clk_latch = 0;
         device_cold_reset(DEVICE(&s->dport));
         device_cold_reset(DEVICE(&s->intmatrix));
         device_cold_reset(DEVICE(&s->aes));
@@ -1794,10 +1817,17 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
     memory_region_init_io(bt_lc_io, OBJECT(dev), &bt_lc_ops, s, "esp32.bt_lc", 0x1000);
     memory_region_add_subregion(sys_mem, DR_REG_BT_BASE, bt_lc_io);
 
-    /* 1b. BT RF/Modem registers (0x3ff5c000) - RAM for filter coefficients etc */
-    MemoryRegion *bt_rf_io = g_new(MemoryRegion, 1);
-    memory_region_init_ram(bt_rf_io, OBJECT(dev), "esp32.bt_rf", 0x1000, &error_fatal);
-    memory_region_add_subregion(sys_mem, 0x3ff5c000, bt_rf_io);
+    /*
+     * The BT coefficient RAM overlaps NRX. With Wi-Fi present, keep the
+     * NRX stub visible so calibration can poll its ready bit at offset 0x18.
+     */
+    if (!qemu_find_nic_info(TYPE_ESP32_WIFI, false, NULL)) {
+        MemoryRegion *bt_rf_io = g_new(MemoryRegion, 1);
+
+        memory_region_init_ram(bt_rf_io, OBJECT(dev), "esp32.bt_rf", 0x1000,
+                               &error_fatal);
+        memory_region_add_subregion(sys_mem, DR_REG_NRX_BASE, bt_rf_io);
+    }
 
     /* 2. Radio PHY / Baseband (0x3ff71000) */
     MemoryRegion *bt_phy_io = g_new(MemoryRegion, 1);
@@ -1838,6 +1868,9 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
     /* Initialize BLE timer for interrupt generation - connect to BT_BB interrupt */
     {
         qemu_irq bt_bb_irq = qdev_get_gpio_in(DEVICE(&s->intmatrix), ETS_BT_BB_INTR_SOURCE);
+        rwbt_irq = qdev_get_gpio_in(DEVICE(&s->intmatrix), ETS_RWBT_INTR_SOURCE);
+        bt_trace = getenv("ESP32_BT_TRACE") != NULL;
+        bt_fine_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, bt_fine_expire, s);
         ble_timer_init(bt_bb_irq);
         qemu_log("BLE Timer initialized (IRQ connected to BT_BB_INTR_SOURCE=%d)\n",
                  ETS_BT_BB_INTR_SOURCE);
@@ -1873,6 +1906,8 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
         object_property_set_link(OBJECT(&s->intmatrix), name, OBJECT(qemu_get_cpu(i)), &error_abort);
     }
     qdev_realize(DEVICE(&s->intmatrix), &s->periph_bus, &error_fatal);
+    s->dport.irq_raw = s->intmatrix.irq_raw;
+    s->dport.irq_count = ARRAY_SIZE(s->intmatrix.irq_raw);
     DeviceState* intmatrix_dev = DEVICE(&s->intmatrix);
     memory_region_add_subregion_overlap(dport_mem, ESP32_DPORT_PRO_INTMATRIX_BASE, sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->intmatrix), 0), -1);
 
@@ -2010,10 +2045,9 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
     const hwaddr spi_base[] = {
             DR_REG_SPI0_BASE, DR_REG_SPI1_BASE, DR_REG_SPI2_BASE, DR_REG_SPI3_BASE
     };
-    // speed up vspi and hspi by allowng the controller to send 32 bits at a time.
-    // this is only suppoerted by the st7789v 
-    object_property_set_bool(OBJECT(&s->spi[2]),"xfer_32_bits",true, &error_abort);
-    object_property_set_bool(OBJECT(&s->spi[3]),"xfer_32_bits",true, &error_abort);
+    /* The ST7789V on HSPI/VSPI uses a write-only byte stream. */
+    object_property_set_bool(OBJECT(&s->spi[2]), "tx-only", true, &error_abort);
+    object_property_set_bool(OBJECT(&s->spi[3]), "tx-only", true, &error_abort);
     for (int i = 0; i < ESP32_SPI_COUNT; ++i) {        
         qdev_realize(DEVICE(&s->spi[i]), &s->periph_bus, &error_fatal);
 

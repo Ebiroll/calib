@@ -213,6 +213,11 @@ static void esp32_spi_cs_set(Esp32SpiState *s, int value)
 
 static void esp32_spi_transaction(Esp32SpiState *s, Esp32SpiTransaction *t)
 {
+    if (s->tx_only) {
+        /* LCD writes must preserve the FIFO and omit trailing word padding. */
+        esp32_spi_txrx_buffer(s, t->data, t->data_tx_bytes, 0);
+        return;
+    }
     if(s->xfer_32_bits) {
         uint32_t *data=(uint32_t *)(t->data);
         for (int i = 0; i < (t->data_tx_bytes+3)/4; i++) {
@@ -426,6 +431,7 @@ static void esp32_spi_init(Object *obj)
 }
 
 static Property esp32_spi_properties[] = {
+    DEFINE_PROP_BOOL("tx-only", Esp32SpiState, tx_only, false),
     DEFINE_PROP_BOOL("xfer_32_bits",Esp32SpiState,xfer_32_bits,false),
     DEFINE_PROP_END_OF_LIST(),
 };

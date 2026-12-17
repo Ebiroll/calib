@@ -74,6 +74,9 @@ typedef struct Esp32DportState {
     uint32_t cpuperiod_sel;
     uint32_t cache_ill_trap_en_reg;
     uint32_t slave_spi_config_reg;
+    uint32_t wifi_clk_en;
+    const uint8_t *irq_raw;
+    unsigned irq_count;
     uint32_t bt_lpck_div_int;
     uint32_t bt_lpck_div_frac;
 
@@ -126,6 +129,9 @@ REG32(DPORT_APP_CACHE_CTRL1, 0x5C)
     FIELD(DPORT_APP_CACHE_CTRL1, MASK_IRAM0, 0, 1)
 
 REG32(DPORT_SLAVE_SPI_CONFIG, 0xC8)
+REG32(DPORT_WIFI_CLK_EN, 0xCC)
+REG32(DPORT_PRO_INTR_STATUS_0, 0xEC)
+REG32(DPORT_APP_INTR_STATUS_2, 0x100)
     FIELD(DPORT_SLAVE_SPI_CONFIG, SLAVE_SPI_ENCRYPT_ENABLE, 8, 1)
     FIELD(DPORT_SLAVE_SPI_CONFIG, SLAVE_SPI_DECRYPT_ENABLE, 12, 1)
 

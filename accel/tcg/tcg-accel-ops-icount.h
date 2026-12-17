@@ -10,6 +10,8 @@
 #ifndef TCG_ACCEL_OPS_ICOUNT_H
 #define TCG_ACCEL_OPS_ICOUNT_H
 
+extern uint64_t icount_max_slice;
+
 void icount_handle_deadline(void);
 void icount_prepare_for_run(CPUState *cpu, int64_t cpu_budget);
 int64_t icount_percpu_budget(int cpu_count);

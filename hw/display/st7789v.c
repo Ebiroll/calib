@@ -2,8 +2,7 @@
  * ST7789V LCD Emulation
  * This emulates the display on a TTGO-TDisplay Board
  * It draws the LCD in a skin and handles mouse clicks on the buttons  
- * To speed up emulation, this uses 32 bit spi transfers from the controller.
- * It wouldn't be hard to make it do 8 bit transfers instead.
+ * Accept byte transfers from ESP32 SPI and packed words from the S3 LCD.
  * 
  * Martin Johnson 2020 M.J.Johnson@massey.ac.nz
  *
@@ -60,6 +59,8 @@ struct  St7789vState {
     SSIPeripheral ssidev;
     ConsoleState *con;
     bool iss3;
+    uint32_t pending;
+    unsigned pending_bytes;
     qemu_irq button[2];
     qemu_irq reset;
 };
@@ -171,8 +172,6 @@ static void set_landscape(St7789vState *s) {
     draw_skin(c);
 }
 
-// transfer 32 bits at a time to speed things up.
-// this needs the spi controller to do the same thing.
 static uint32_t st7789v_transfer(SSIPeripheral *dev, uint32_t data)
 {
     ConsoleState *c=&console_state;
@@ -180,8 +179,30 @@ static uint32_t st7789v_transfer(SSIPeripheral *dev, uint32_t data)
 //    printf(" st7789 %x %x\n", c->current_command, data);
     uint8_t *bytes;
     if(c->cmd_mode) {
-        c->current_command=data;
+        s->pending_bytes = 0;
+        c->current_command = data & 0xff;
     } else {
+        /* SPI delivers bytes. The S3 LCD controller sends packed words. */
+        if (!s->iss3) {
+            unsigned count = 1;
+
+            if (c->current_command == ST7789_CASET ||
+                c->current_command == ST7789_RASET) {
+                count = 4;
+            } else if (c->current_command == ST7789_RAMWR ||
+                       c->current_command == ST7789_RAMCTRL) {
+                count = 2;
+            }
+            if (!s->pending_bytes) {
+                s->pending = 0;
+            }
+            s->pending |= (data & 0xff) << (8 * s->pending_bytes);
+            if (++s->pending_bytes < count) {
+                return 0;
+            }
+            data = s->pending;
+            s->pending_bytes = 0;
+        }
         switch (c->current_command) {
             case ST7789_MADCTL:
                 if (data == 0 || data == 8) {  // portrait
@@ -215,7 +236,7 @@ static uint32_t st7789v_transfer(SSIPeripheral *dev, uint32_t data)
 		//printf("ST7789_RAMCTRL %x\n",data);
                 break;
             case ST7789_RAMWR:
-                for(int i=0;i<2;i++) {
+                for (int i = 0; i < (s->iss3 ? 2 : 1); i++) {
                     uint16_t d16=data;
                     if(!c->little_endian) {
                         d16=(d16>>8) | (d16<<8);
@@ -493,6 +514,7 @@ static void st7789v_realize(SSIPeripheral *d, Error **errp) {
 }
 
 static void st7789v_reset(DeviceState *dev) {
+    ST7789V(dev)->pending_bytes = 0;
     if (console_state.con != 0) {
         int64_t now=qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         console_state.lasttime=now;

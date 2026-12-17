@@ -269,6 +269,8 @@ qtests_s390x = \
    'cpu-plug-test',
    'migration-test']
 
+qtests_xtensa = config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['esp32-bt-test'] : []
+
 qtests_riscv32 = \
   (config_all_devices.has_key('CONFIG_SIFIVE_E_AON') ? ['sifive-e-aon-watchdog-test'] : [])
 

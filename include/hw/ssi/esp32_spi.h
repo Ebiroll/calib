@@ -20,6 +20,7 @@ typedef struct Esp32SpiState {
     SSIBus *spi;
     qemu_irq dma_irq;
     QEMUTimer spi_timer;
+    bool tx_only;
     bool xfer_32_bits;
     uint32_t addr_reg;
     uint32_t ctrl_reg;

@@ -431,6 +431,9 @@ static QemuOptsList qemu_icount_opts = {
     .head = QTAILQ_HEAD_INITIALIZER(qemu_icount_opts.head),
     .desc = {
         {
+            .name = "max-slice",
+            .type = QEMU_OPT_NUMBER,
+        }, {
             .name = "shift",
             .type = QEMU_OPT_STRING,
         }, {

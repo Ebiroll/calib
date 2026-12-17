@@ -62,6 +62,21 @@ static uint64_t esp32_dport_read(void *opaque, hwaddr addr, unsigned int size)
     Esp32DportState *s = ESP32_DPORT(opaque);
     uint64_t r = 0;
     switch (addr) {
+    case A_DPORT_PRO_INTR_STATUS_0 ... A_DPORT_APP_INTR_STATUS_2: {
+        /* Both cores see the same sources before interrupt routing. */
+        unsigned bank = ((addr - A_DPORT_PRO_INTR_STATUS_0) / 4) % 3;
+        unsigned base = bank * 32;
+
+        for (unsigned i = 0; i < 32 && base + i < s->irq_count; i++) {
+            if (s->irq_raw[base + i]) {
+                r |= BIT(i);
+            }
+        }
+        break;
+    }
+    case A_DPORT_WIFI_CLK_EN:
+        r = s->wifi_clk_en;
+        break;
     case A_DPORT_APPCPU_RESET:
         r = s->appcpu_reset_state;
         break;
@@ -140,6 +155,9 @@ static void esp32_dport_write(void *opaque, hwaddr addr,
     bool old_state;
     uint32_t old_val;
     switch (addr) {
+    case A_DPORT_WIFI_CLK_EN:
+        s->wifi_clk_en = value;
+        break;
     case A_DPORT_APPCPU_RESET:
         old_state = s->appcpu_reset_state;
         s->appcpu_reset_state = value & 1;
@@ -381,6 +399,7 @@ static void esp32_dport_reset_hold(Object *obj, ResetType type)
     Esp32DportState *s = ESP32_DPORT(obj);
 
     s->appcpu_boot_addr = 0;
+    s->wifi_clk_en = 0xfffce030;
     s->appcpu_clkgate_state = false;
     s->appcpu_reset_state = true;
     s->appcpu_stall_state = false;

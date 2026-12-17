@@ -37,6 +37,7 @@
 #include "hw/core/cpu.h"
 #include "sysemu/cpu-timers.h"
 #include "sysemu/cpu-timers-internal.h"
+#include "tcg-accel-ops-icount.h"
 
 /*
  * ICOUNT: Instruction Counter
@@ -45,6 +46,7 @@
  * is TCG-specific, and does not need to be built for other accels.
  */
 static bool icount_sleep = true;
+uint64_t icount_max_slice;
 /* Arbitrarily pick 1MIPS as the minimum allowable speed.  */
 #define MAX_ICOUNT_SHIFT 10
 
@@ -420,6 +422,8 @@ bool icount_configure(QemuOpts *opts, Error **errp)
     bool sleep = qemu_opt_get_bool(opts, "sleep", true);
     bool align = qemu_opt_get_bool(opts, "align", false);
     long time_shift = -1;
+
+    icount_max_slice = qemu_opt_get_number(opts, "max-slice", 0);
 
     if (!option) {
         if (qemu_opt_get(opts, "align") != NULL) {
