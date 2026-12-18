@@ -15,6 +15,7 @@ parser.add_argument("--qemu", default="build/qemu-system-xtensa")
 parser.add_argument("--trace", default="adv.trace")
 parser.add_argument("--switch", action="store_true", help="also switch channels and stop")
 parser.add_argument("--lab", action="store_true", help="select the test beacon static random address")
+parser.add_argument("--pcap", help="write simulated BLE packets to this file")
 args = parser.parse_args()
 rom = Path(__file__).resolve().parents[1] / "pc-bios"
 elf = args.build / "ble_beacon.elf"
@@ -40,7 +41,10 @@ with tempfile.TemporaryDirectory() as tmp:
                 offset, name = line.split()
                 flash.seek(int(offset, 16))
                 flash.write((args.build / name).read_bytes())
-    cmd = [args.qemu, "-L", str(rom), "-M", "esp32", "-display", "none",
+    machine = "esp32"
+    if args.pcap:
+        machine += ",ble-pcap=" + args.pcap.replace(",", ",,")
+    cmd = [args.qemu, "-L", str(rom), "-M", machine, "-display", "none",
            "-nic", "none", "-drive", f"file={image},if=mtd,format=raw",
            "-icount", "shift=4,max-slice=48", "-global",
            "driver=timer.esp32.timg,property=wdt_disable,value=true",

@@ -120,11 +120,75 @@ static void test_ble_exchange(void)
     qtest_quit(s);
 }
 
+static void test_ble_pcap(void)
+{
+    const unsigned em = 0x3ffb0000;
+    const unsigned ble = BT_BASE + 0x200;
+    static const uint8_t header[] = {
+        0xa1, 0xb2, 0xc3, 0xd4, 0, 2, 0, 4, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 5, 0xdc, 0, 0, 1, 0,
+    };
+    /* Grey-A74, captured with HackRF on advertising channel 38. */
+    static const uint8_t packet[] = {
+        12, 0x81, 0, 0, 0, 0, 0, 0, 1, 0,
+        0xd6, 0xbe, 0x89, 0x8e, 0x42, 0x13,
+        0xc4, 0x91, 0x52, 0x7b, 0x3a, 0xd6, 2, 1, 4, 9, 9,
+        'G', 'r', 'e', 'y', '-', 'A', '7', '4', 0x3b, 0x47, 0x30,
+    };
+    g_autofree char *dir = g_dir_make_tmp("esp32-ble-XXXXXX", NULL);
+    g_autofree char *path = g_build_filename(dir, "test.pcap", NULL);
+    g_autofree char *buf = NULL;
+    gsize len;
+    QTestState *s;
+
+    g_assert_nonnull(dir);
+    s = qtest_initf("-machine esp32,ble-pcap=%s -nic none", path);
+    qtest_writel(s, CLK_EN, 1U << 11);
+    qtest_writel(s, ble, 0x100);
+    qtest_writel(s, ble + 0x24, 0x7b5291c4);
+    qtest_writel(s, ble + 0x28, 0x1d63a);
+    qtest_writel(s, ble + 0x90, 2);
+    qtest_writeb(s, em + 0x4c, 24);
+    qtest_writew(s, em + 0x3e0, 0xf604);
+    qtest_writew(s, em + 0x3e6, 0xbed6);
+    qtest_writew(s, em + 0x3e8, 0x8e89);
+    qtest_writew(s, em + 0x3ea, 0x5555);
+    qtest_writew(s, em + 0x3ec, 0x55);
+    qtest_writew(s, em + 0x3f6, 0x620);
+    qtest_writew(s, em + 0x622, 0x1302);
+    qtest_writew(s, em + 0x624, 0xb70);
+    qtest_memwrite(s, em + 0xb70, packet + 22, 13);
+    qtest_writel(s, em, 0x03e00002);
+    qtest_clock_step(s, 625000);
+    /* Rotate channel 38 to 2480 MHz and change CRCInit as on the Grey. */
+    qtest_writeb(s, em + 0x4c, 78);
+    qtest_writeb(s, em + 0x3ea, 0x56);
+    qtest_writel(s, em + 4, 0x03e00002);
+    qtest_clock_step(s, 625000);
+    /* Out-of-range payload and control pointers must not emit records. */
+    qtest_writew(s, em + 0x624, 0x7fff);
+    qtest_writel(s, em + 8, 0x03e00002);
+    qtest_writel(s, em + 12, 0x7fff0002);
+    qtest_clock_step(s, 1250000);
+    qtest_quit(s);
+
+    g_assert_true(g_file_get_contents(path, &buf, &len, NULL));
+    g_assert_cmpuint(len, ==, 24 + 2 * (16 + sizeof(packet)));
+    g_assert_cmpmem(buf, 24, header, sizeof(header));
+    g_assert_cmpmem(buf + 40, sizeof(packet), packet, sizeof(packet));
+    g_assert_cmpuint(buf[94], ==, 39);
+    g_assert_cmpmem(buf + 95, 34, packet + 1, 34);
+    g_assert_cmpmem(buf + len - 3, 3, "\xca\xeb\x37", 3);
+    unlink(path);
+    rmdir(dir);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("/esp32/bt/clock", test_clock);
     qtest_add_func("/esp32/bt/fine-target", test_fine_target);
     qtest_add_func("/esp32/bt/ble-exchange", test_ble_exchange);
+    qtest_add_func("/esp32/bt/ble-pcap", test_ble_pcap);
     return g_test_run();
 }

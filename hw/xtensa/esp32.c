@@ -11,6 +11,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/host-utils.h"
 #include "qemu/log.h"
 #include "qemu/error-report.h"
 #include "qemu/units.h"
@@ -724,12 +725,126 @@ static void ble_et_reset(void)
     ble_et_irq();
 }
 
+/* Big-endian pcap records, little-endian Bluetooth LL data (linktype 256). */
+static FILE *ble_pcap;
+
+static void ble_pcap_write(const void *data, size_t len)
+{
+    if (fwrite(data, 1, len, ble_pcap) != len || fflush(ble_pcap)) {
+        error_report("ESP32 BLE capture write failed: %s", strerror(errno));
+        fclose(ble_pcap);
+        ble_pcap = NULL;
+    }
+}
+
+static void ble_pcap_open(const char *path)
+{
+    static const uint8_t header[24] = {
+        0xa1, 0xb2, 0xc3, 0xd4, 0, 2, 0, 4,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 5, 0xdc, 0, 0, 1, 0,
+    };
+
+    ble_pcap = fopen(path, "wb");
+    if (!ble_pcap) {
+        error_report("Cannot open BLE capture '%s': %s", path, strerror(errno));
+        exit(EXIT_FAILURE);
+    }
+    ble_pcap_write(header, sizeof(header));
+    if (!ble_pcap) {
+        exit(EXIT_FAILURE);
+    }
+}
+
+/* Reflect the 24-bit control structure seed for LSB-first bytes. */
+static uint32_t ble_adv_crc(const uint8_t *p, unsigned len, uint32_t seed)
+{
+    uint32_t crc = revbit32(seed) >> 8;
+
+    while (len--) {
+        crc ^= *p++;
+        for (int i = 0; i < 8; i++) {
+            crc = (crc >> 1) ^ ((crc & 1) ? 0xda6000 : 0);
+        }
+    }
+    return crc;
+}
+
+static void ble_capture_adv(unsigned cs)
+{
+    const uint8_t *em = ble_et[0].entry;
+    uint8_t record[16 + 10 + 4 + 2 + 37 + 3] = { 0 };
+    uint8_t *ph = record + 16;
+    uint8_t *pdu = ph + 14;
+    unsigned desc, data, len, size;
+    uint32_t seed;
+    int64_t us = qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
+    uint32_t crc;
+
+    /* Only the observed ESP32 legacy ADV_NONCONN_IND layout. */
+    if (cs > BT_EM_SIZE - 24 || em[cs] != 4 ||
+        ldl_le_p(em + cs + 6) != 0x8e89bed6) {
+        return;
+    }
+    desc = lduw_le_p(em + cs + 22);
+    if (!desc || desc > BT_EM_SIZE - 6 || (em[desc + 2] & 15) != 2) {
+        return;
+    }
+    len = em[desc + 3];
+    data = lduw_le_p(em + desc + 4);
+    if (len < 6 || len > 37 || data > BT_EM_SIZE - (len - 6)) {
+        return;
+    }
+
+    size = 10 + 4 + 2 + len + 3;
+    stl_be_p(record, us / 1000000);
+    stl_be_p(record + 4, us % 1000000);
+    stl_be_p(record + 8, size);
+    stl_be_p(record + 12, size);
+    ph[1] = 0x81; /* No signal measurement. */
+    ph[8] = 1;    /* Dewhitened. */
+    memcpy(ph + 10, em + cs + 6, 4);
+    pdu[0] = 2 | (btdm_state.blebdaddru & BIT(16) ? BIT(6) : 0);
+    pdu[1] = len;
+    stl_le_p(pdu + 2, btdm_state.blebdaddrl);
+    stw_le_p(pdu + 6, btdm_state.blebdaddru);
+    memcpy(pdu + 8, em + data, len - 6);
+    seed = ldl_le_p(em + cs + 10) & 0xffffff;
+    crc = ble_adv_crc(pdu, len + 2, seed);
+    stw_le_p(pdu + 2 + len, crc);
+    pdu[4 + len] = crc >> 16;
+
+    /* The three primary channels look up MHz offsets in the even bank.
+     * Each simulated event has one timestamp, without sub-slot timing. */
+    for (unsigned i = 0; i < 3 && ble_pcap; i++) {
+        static const uint8_t index[] = { 0, 12, 39 };
+        uint8_t offset = em[0x40 + index[i]];
+
+        if (!(btdm_state.bleadvchmap & BIT(i))) {
+            continue;
+        }
+        /* Linktype 256 cannot describe off-grid tuning. */
+        ph[0] = offset <= 78 && !(offset & 1) ? offset / 2 : 0xff;
+        if (bt_trace) {
+            qemu_log("BT_ADV cs=%04x desc=%04x addr=%04x%08x txadd=%u "
+                     "seed=%06x map=%x ch=%u offset=%u\n",
+                     cs, desc, btdm_state.blebdaddru & 0xffff,
+                     btdm_state.blebdaddrl, pdu[0] >> 6, seed,
+                     btdm_state.bleadvchmap, 37 + i, offset);
+        }
+        ble_pcap_write(record, 16 + size);
+    }
+}
+
 static void ble_et_complete(void *opaque)
 {
     BLEExchangeSlot *slot = opaque;
 
     if (ldl_le_p(slot->entry) != slot->armed) {
         return;
+    }
+    if (ble_pcap) {
+        ble_capture_adv(slot->armed >> 16);
     }
     stl_le_p(slot->entry, slot->armed | 0x10);
     if (bt_trace) {
@@ -2448,6 +2563,7 @@ static uint64_t translate_phys_addr(void *opaque, uint64_t addr)
 
 struct Esp32MachineState {
     MachineState parent;
+    char *ble_pcap_path;
 
     Esp32SocState esp32;
     DeviceState *flash_dev;
@@ -2559,6 +2675,28 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
     }
 }
 
+static char *esp32_get_ble_pcap(Object *obj, Error **errp)
+{
+    return g_strdup(ESP32_MACHINE(obj)->ble_pcap_path);
+}
+
+static void esp32_set_ble_pcap(Object *obj, const char *path, Error **errp)
+{
+    Esp32MachineState *ms = ESP32_MACHINE(obj);
+
+    g_free(ms->ble_pcap_path);
+    ms->ble_pcap_path = g_strdup(path);
+}
+
+static void esp32_machine_finalize(Object *obj)
+{
+    if (ble_pcap) {
+        fclose(ble_pcap);
+        ble_pcap = NULL;
+    }
+    g_free(ESP32_MACHINE(obj)->ble_pcap_path);
+}
+
 static void esp32_machine_init(MachineState *machine)
 {
     BlockBackend* blk = NULL;
@@ -2573,6 +2711,10 @@ static void esp32_machine_init(MachineState *machine)
     Esp32MachineState *ms = ESP32_MACHINE(machine);
     object_initialize_child(OBJECT(ms), "soc", &ms->esp32, TYPE_ESP32_SOC);
     Esp32SocState *ss = ESP32_SOC(&ms->esp32);
+
+    if (ms->ble_pcap_path) {
+        ble_pcap_open(ms->ble_pcap_path);
+    }
 
     if (blk) {
         ss->dport.flash_blk = blk;
@@ -2697,6 +2839,10 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
     mc->desc = "Espressif ESP32 machine";
+    object_class_property_add_str(oc, "ble-pcap", esp32_get_ble_pcap,
+                                  esp32_set_ble_pcap);
+    object_class_property_set_description(oc, "ble-pcap",
+        "Write simulated legacy BLE advertisements to a pcap file");
     mc->init = esp32_machine_init;
     mc->max_cpus = 2;
     mc->is_default = true;
@@ -2709,6 +2855,7 @@ static const TypeInfo esp32_info = {
     .name = TYPE_ESP32_MACHINE,
     .parent = TYPE_MACHINE,
     .instance_size = sizeof(Esp32MachineState),
+    .instance_finalize = esp32_machine_finalize,
     .class_init = esp32_machine_class_init,
 };
 

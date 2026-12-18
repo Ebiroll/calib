@@ -25,7 +25,7 @@ try:
         if match:
             name = symbols.get(int(match[1], 16), "")
             print((line.rstrip() + " " + name).rstrip(), flush=True)
-        elif line.startswith(("BT_RX ", "BT_ET ", "BT_SLOT ")):
+        elif line.startswith(("BT_RX ", "BT_ET ", "BT_ADV ", "BT_SLOT ")):
             print(line.rstrip(), flush=True)
 except BrokenPipeError:
     sys.stdout.close()
